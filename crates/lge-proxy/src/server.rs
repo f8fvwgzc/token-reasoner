@@ -113,6 +113,10 @@ pub struct Settings {
     pub pack_conversation_budget: usize,
     /// Index a git repository the first time the agent works in it.
     pub auto_index: bool,
+    /// Delete, once a day, graphs of folders the daemon does not list that
+    /// were not written for this many days or whose folder is gone. 0: never
+    /// (the default; a graph also holds the facts learned in its folder).
+    pub prune_graphs_days: u32,
     /// The mode of each rule.
     pub rules: RuleModes,
     /// The share of new conversations in the holdout arm (every rule in
@@ -208,6 +212,7 @@ impl Default for Settings {
             context_budget: o.context_budget,
             pack_conversation_budget: o.pack_conversation_budget,
             auto_index: true,
+            prune_graphs_days: 0,
             rules: o.rules,
             holdout_share: 0.0,
             demoted: BTreeMap::new(),
@@ -228,6 +233,7 @@ struct SettingsPatch {
     context_budget: Option<usize>,
     pack_conversation_budget: Option<usize>,
     auto_index: Option<bool>,
+    prune_graphs_days: Option<u32>,
     rules: Option<serde_json::Map<String, Value>>,
     holdout_share: Option<f64>,
     demoted: Option<BTreeMap<String, String>>,
@@ -274,6 +280,7 @@ impl TryFrom<SettingsPatch> for Settings {
         s.context_budget = p.context_budget.unwrap_or(s.context_budget);
         s.pack_conversation_budget = p.pack_conversation_budget.unwrap_or(s.pack_conversation_budget);
         s.auto_index = p.auto_index.unwrap_or(s.auto_index);
+        s.prune_graphs_days = p.prune_graphs_days.unwrap_or(s.prune_graphs_days);
         s.holdout_share = valid_share(p.holdout_share.unwrap_or(0.0));
         s.demoted = p.demoted.unwrap_or_default();
         s.rule_since = p.rule_since.unwrap_or_default();
@@ -341,6 +348,9 @@ impl Settings {
         }
         if let Some(v) = p.auto_index {
             self.auto_index = v;
+        }
+        if let Some(v) = p.prune_graphs_days {
+            self.prune_graphs_days = v;
         }
         if let Some(v) = p.holdout_share {
             self.holdout_share = valid_share(v);
@@ -2907,6 +2917,24 @@ impl Daemon {
         Ok(value)
     }
 
+    /// Delete the graphs no listed folder uses (see [`crate::graphs::unused`]):
+    /// on the page's button, and once a day when `prune_graphs_days` is set.
+    fn prune_graphs(&self, days: u32) -> Value {
+        let listed: std::collections::HashSet<String> =
+            lock(&self.repos).keys().map(|r| crate::graphs::dir_name(r)).collect();
+        let deleted = crate::graphs::prune(&self.cfg.data_dir, &listed, days, std::time::SystemTime::now());
+        *lock(&self.graph_sizes) = None;
+        let bytes: u64 = deleted.iter().map(|(_, b)| b).sum();
+        if !deleted.is_empty() {
+            eprintln!(
+                "lge: deleted {} unused graph(s), {} MB, unused for {days} day(s) or their folder gone",
+                deleted.len(),
+                bytes / 1_048_576
+            );
+        }
+        json!({ "deleted": deleted.iter().map(|(n, _)| n).collect::<Vec<_>>(), "bytes": bytes, "days": days })
+    }
+
     /// Delete the graph folder of a project folder or by name, after a person
     /// asked: refused for a listed folder. Returns the bytes freed.
     fn delete_graph(&self, root: Option<&Path>, dir: Option<&str>) -> Result<Value> {
@@ -3420,6 +3448,18 @@ impl Daemon {
                     .ok_or_else(|| anyhow!("`path` is required"));
                 path.map(|p| json!({ "removed": self.remove_repo(&p) }))
             }
+            (Method::Post, "/lge/api/graphs/prune") => {
+                let days = body
+                    .get("days")
+                    .and_then(Value::as_u64)
+                    .map(|d| d.min(3650) as u32)
+                    .unwrap_or_else(|| lock(&self.settings).prune_graphs_days);
+                if days == 0 {
+                    Err(anyhow!("give `days` (at least 1), or set prune_graphs_days first"))
+                } else {
+                    Ok(self.prune_graphs(days))
+                }
+            }
             (Method::Delete, "/lge/api/graphs") => {
                 let dir = query_value(query, "dir");
                 let root = query_value(query, "path").map(PathBuf::from).or_else(path_arg);
@@ -3507,6 +3547,22 @@ pub fn bind(daemon: &Arc<Daemon>) -> Result<(tiny_http::Server, std::net::Socket
 
 /// Serve until the process ends: one thread per request.
 pub fn run(daemon: Arc<Daemon>, server: tiny_http::Server) {
+    // The daily clean-up of unused graphs, when it is turned on: checked every
+    // hour, run once a day (and an hour after the daemon starts).
+    {
+        let daemon = daemon.clone();
+        std::thread::spawn(move || {
+            let mut last: Option<Instant> = None;
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+                let days = lock(&daemon.settings).prune_graphs_days;
+                if days > 0 && last.is_none_or(|t| t.elapsed() >= Duration::from_secs(86_400)) {
+                    daemon.prune_graphs(days);
+                    last = Some(Instant::now());
+                }
+            }
+        });
+    }
     for request in server.incoming_requests() {
         let daemon = daemon.clone();
         std::thread::spawn(move || daemon.handle(request));

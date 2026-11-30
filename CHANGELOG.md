@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.0.12 (2026-11-30)
+
+- Fix: `lge report --redact` kept folder names: a path became its last component, which
+  is the project's own name, and graph folder names (`<name>-<hash>`) were not touched.
+  Every folder name is now `folder N`, the same in every section, in graph folder names
+  too (`folder 1-008fd02f`, including names with spaces), and a bulky folder inside a
+  repository keeps only its last component.
+- Unused graphs can be deleted every day: `prune_graphs_days` (Folders tab, or
+  `POST /lge/api/settings`), 0 = never, the default. A graph is unused when no listed
+  folder uses it and it was not written for that many days, or its folder no longer
+  exists. A listed folder's graph is never deleted. The Folders tab also has a "Delete
+  unused now" button (`POST /lge/api/graphs/prune` with `days`), which asks first. A
+  graph also holds the facts learned in its folder; they are deleted with it.
+
 ## v0.0.11 (2026-11-29)
 
 Token techniques from Gortex (Apache-2.0) for lge's MCP tools, in lge's own Rust, and a new page.

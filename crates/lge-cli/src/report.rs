@@ -1466,6 +1466,10 @@ struct Redactor {
     /// Absolute folders the status names (listed folders, graphs, workspaces).
     roots: Vec<String>,
     home: Option<String>,
+    /// Folder names (a folder's last component, and the name a graph's
+    /// directory is made from) -> `folder N`, longest first. A folder's own
+    /// name is often a project or company name, so it is not kept either.
+    names: Vec<(String, String)>,
 }
 
 impl Redactor {
@@ -1477,6 +1481,7 @@ impl Redactor {
             labels: HashMap::new(),
             roots: Vec::new(),
             home,
+            names: Vec::new(),
         };
         // Labels in the table's order first, then the sessions only other sections name.
         if let Some(rows) = list(status, "/sessions") {
@@ -1510,6 +1515,44 @@ impl Redactor {
         for x in list(status, "/sessions").unwrap_or(&[]) {
             roots.extend(text(x, "/repo"));
         }
+        // Folder names, numbered in the order they first appear.
+        let mut names: Vec<String> = Vec::new();
+        let mut add = |n: &str| {
+            let n = n.trim();
+            if n.len() > 1 && n != "~" && !names.iter().any(|x| x == n) {
+                names.push(n.to_string());
+            }
+        };
+        for p in &roots {
+            if let Some(last) = p
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .find(|c| !c.is_empty())
+            {
+                if !is_home_folder(p) {
+                    add(last);
+                }
+            }
+        }
+        for x in list(status, "/repos").unwrap_or(&[]) {
+            add(text(x, "/name").unwrap_or(""));
+            add(graph_dir_name(text(x, "/graph_dir").unwrap_or("")));
+        }
+        for x in list(status, "/graphs/graphs").unwrap_or(&[]) {
+            add(graph_dir_name(text(x, "/dir").unwrap_or("")));
+        }
+        let mut labelled: Vec<(String, String)> = Vec::new();
+        for (i, n) in names.iter().enumerate() {
+            let label = format!("folder {}", i + 1);
+            labelled.push((n.clone(), label.clone()));
+            // The same name as a graph directory spells it.
+            let dir = graph_dir_spelling(n);
+            if dir != *n && !names.contains(&dir) {
+                labelled.push((dir, label));
+            }
+        }
+        labelled.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
+        r.names = labelled;
         let mut roots: Vec<String> = roots
             .into_iter()
             .filter(|p| is_absolute(p))
@@ -1552,6 +1595,14 @@ impl Redactor {
             Value::String(s) => *s = self.string(s, key),
             Value::Array(items) => {
                 for item in items {
+                    if key == Some("bulky") {
+                        // A folder inside a repository: its parents can name a service.
+                        for k in ["path", "ignore_line"] {
+                            if let Some(Value::String(p)) = item.get_mut(k) {
+                                *p = inner_last(p);
+                            }
+                        }
+                    }
                     self.value(item, key);
                 }
             }
@@ -1580,13 +1631,41 @@ impl Redactor {
     }
 
     fn string(&self, s: &str, key: Option<&str>) -> String {
-        match key {
+        let out = match key {
             Some("upstream_api" | "upstream_chatgpt") if !DEFAULT_UPSTREAMS.contains(&s) => {
-                "(custom upstream, redacted)".to_string()
+                return "(custom upstream, redacted)".to_string();
             }
             Some(k) if PATH_KEYS.contains(&k) && is_absolute(s) => self.short(s),
             _ => self.text(s),
+        };
+        self.folder_names(&out)
+    }
+
+    /// Every known folder name, where it stands as a name of its own (not
+    /// inside a longer word), replaced by its label.
+    fn folder_names(&self, s: &str) -> String {
+        let mut out = s.to_string();
+        for (name, label) in &self.names {
+            let mut result = String::with_capacity(out.len());
+            let mut rest = out.as_str();
+            let mut before: Option<char> = None;
+            while let Some(i) = rest.find(name.as_str()) {
+                let prev = rest[..i].chars().last().or(before);
+                let next = rest[i + name.len()..].chars().next();
+                let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+                result.push_str(&rest[..i]);
+                if word(prev) || word(next) {
+                    result.push_str(name);
+                } else {
+                    result.push_str(label);
+                }
+                before = name.chars().last();
+                rest = &rest[i + name.len()..];
+            }
+            result.push_str(rest);
+            out = result;
         }
+        out
     }
 
     /// Free text with every private path in it shortened to its last component.
@@ -1643,6 +1722,39 @@ impl Redactor {
             .find(|c| !c.is_empty())
             .unwrap_or(bare)
             .to_string()
+    }
+}
+
+/// The folder name a graph directory is made from: `<name>-<8 hex digits>`.
+fn graph_dir_name(dir: &str) -> &str {
+    match dir.rsplit_once('-') {
+        Some((name, hash)) if hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit()) => name,
+        _ => "",
+    }
+}
+
+/// A folder name as a graph directory writes it: what is not a letter, a
+/// digit, `_`, `.` or `-` becomes `-`.
+fn graph_dir_spelling(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || "_.-".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// The last component of a folder inside a repository, keeping a leading or
+/// trailing slash (`/a/b/vendor/` -> `/vendor/`).
+fn inner_last(p: &str) -> String {
+    let lead = if p.starts_with('/') { "/" } else { "" };
+    let trail = if p.ends_with('/') { "/" } else { "" };
+    match p.trim_matches('/').rsplit('/').next() {
+        Some(last) if !last.is_empty() => format!("{lead}{last}{trail}"),
+        _ => p.to_string(),
     }
 }
 
@@ -2055,8 +2167,10 @@ mod tests {
             text.contains("failed: cannot read main.rs: permission denied"),
             "{text}"
         );
-        assert!(text.contains("Add /vendor/blobs/ to .gitignore"), "{text}");
-        assert!(text.contains("demo-app"), "{text}");
+        assert!(text.contains("Add /blobs/ to .gitignore"), "{text}");
+        // Folder names are labels, in graph directories too.
+        assert!(!text.contains("demo-app") && !json.contains("demo-app"), "{text}");
+        assert!(text.contains("folder 1"), "{text}");
         assert!(text.contains("Settings error: cannot parse daemon.json"), "{text}");
         // Numbers are kept.
         assert!(text.contains("1,234,567") && text.contains("9,600,000"), "{text}");
@@ -2112,6 +2226,7 @@ mod tests {
             labels: HashMap::new(),
             roots: vec!["/srv/My Work/app".into(), "/srv/code/app".into()],
             home: Some(HOME.into()),
+            names: Vec::new(),
         };
         assert_eq!(r.text("see /Users/tester/a/b.rs:12."), "see b.rs:12.");
         assert_eq!(r.text("home is /Users/tester, done"), "home is ~, done");
@@ -2121,6 +2236,25 @@ mod tests {
         assert_eq!(r.text("/tmp/other stays"), "/tmp/other stays");
         assert_eq!(r.string("/srv/elsewhere/tool", Some("root")), "tool");
         assert_eq!(r.string("vendor/blobs", Some("path")), "vendor/blobs");
+        let named = Redactor {
+            labels: HashMap::new(),
+            roots: Vec::new(),
+            home: None,
+            names: vec![
+                ("Acme - Core".into(), "folder 2".into()),
+                ("Acme---Core".into(), "folder 2".into()),
+                ("acme-be".into(), "folder 1".into()),
+            ],
+        };
+        assert_eq!(named.string("acme-be", Some("root")), "folder 1");
+        assert_eq!(named.string("acme-be-008fd02f", Some("dir")), "folder 1-008fd02f");
+        assert_eq!(named.string("Acme---Core-c749553b", Some("dir")), "folder 2-c749553b");
+        assert_eq!(named.string("in Acme - Core today", None), "in folder 2 today");
+        assert_eq!(named.string("acme-bed stays", None), "acme-bed stays");
+        assert_eq!(graph_dir_name("acme-be-008fd02f"), "acme-be");
+        assert_eq!(graph_dir_name("plain"), "");
+        assert_eq!(inner_last("svc-acme/vendor"), "vendor");
+        assert_eq!(inner_last("/svc-acme/vendor/"), "/vendor/");
         assert_eq!(shareable_url("http://127.0.0.1:8787"), "http://127.0.0.1:8787");
         assert_eq!(
             shareable_url("http://build-box.internal:8787"),

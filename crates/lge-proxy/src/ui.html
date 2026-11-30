@@ -183,7 +183,10 @@
         </div>
       </div>
       <div class="pane">
-        <h2>Graphs on disk</h2>
+        <h2>Graphs on disk <span class="row"><button id="prune_now">Delete unused now</button></span></h2>
+        <div class="note row"><span>Delete unused graphs every day, after</span>
+          <input type="number" id="prune_graphs_days" min="0" step="1"> <span>days</span> <button id="prune_save">Save</button>
+          <span class="dim">0 = never. Unused: not a listed folder, and not written for that many days or its folder is gone. A graph also holds the facts learned in its folder.</span></div>
         <div class="note dim" id="graphs_line"></div>
         <div class="fill"><table id="graphs"></table></div>
       </div>
@@ -426,6 +429,7 @@ function render(s, seq) {
     $('s_inject').checked = s.settings.inject_context; $('s_shorten').checked = s.settings.shorten_outputs; $('s_auto').checked = s.settings.auto_index;
   }
   if (document.activeElement !== $('pack_conversation_budget')) $('pack_conversation_budget').value = s.settings.pack_conversation_budget;
+  if (document.activeElement !== $('prune_graphs_days')) $('prune_graphs_days').value = s.settings.prune_graphs_days || 0;
   if (document.activeElement !== $('router_apply')) $('router_apply').value = s.settings.router_apply || 'off';
 }
 
@@ -611,6 +615,15 @@ async function openSession(x) {
   } catch (err) { $('drawer_requests').textContent = err.message; }
 }
 $('sessions').onclick = e => { const r = e.target.closest('tr[data-i]'); if (r && shownSessions[+r.dataset.i]) openSession(shownSessions[+r.dataset.i]); };
+$('prune_save').onclick = async () => {
+  const v = Math.max(0, Math.round(Number($('prune_graphs_days').value) || 0));
+  try { await api('settings', 'POST', { prune_graphs_days: v }); say(v ? `Unused graphs are deleted every day after ${v} days.` : 'Unused graphs are kept.'); refresh(); } catch (err) { say(err.message, 'bad'); }
+};
+$('prune_now').onclick = async () => {
+  const days = Math.max(1, Math.round(Number($('prune_graphs_days').value) || 14));
+  if (!confirm(`Delete every graph that is not a listed folder and was not used for ${days} days (or whose folder is gone)? The facts learned in them go too. This cannot be undone.`)) return;
+  try { const r = await api('graphs/prune', 'POST', { days }); say(`Deleted ${r.deleted.length} graph(s), ${(r.bytes / 1048576).toFixed(0)} MB.`); refresh(); } catch (err) { say(err.message, 'bad'); }
+};
 refresh(); setInterval(refresh, 3000);
 </script>
 </body>
